@@ -1,365 +1,918 @@
-// 统一入口：兼容 Cloudflare Workers 和 Pages Functions
-export default {
-  async fetch(request, env, ctx) {
-    // Pages Functions 中 KV 需要从 env 中获取
-    if (env && env.KV && typeof globalThis.KV === 'undefined') {
-      globalThis.KV = env.KV
-    }
-    
-    return handleRequest(request)
-  }
-}
 
-// 常量配置（避免重复创建）
-const CORS_HEADERS = {
+/**
+ * LunaTV Proxy V2.0
+ * Cloudflare Workers 私人长期自用版
+ * 无第三方依赖
+ */
+
+// ==================== 基础配置 ====================
+
+const SOURCES = Object.freeze({
+  jin18: 'https://raw.githubusercontent.com/KonoLLo/LunaTV-config/refs/heads/main/jin18.json',
+  jingjian: 'https://raw.githubusercontent.com/KonoLLo/LunaTV-config/refs/heads/main/jingjian.json',
+  full: 'https://raw.githubusercontent.com/KonoLLo/LunaTV-config/refs/heads/main/LunaTV-config.json'
+});
+
+const CORS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-  'Access-Control-Max-Age': '86400',
-}
+  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Range, Authorization',
+  'Access-Control-Max-Age': '86400'
+};
 
-const EXCLUDE_HEADERS = new Set([
-  'content-encoding', 'content-length', 'transfer-encoding',
-  'connection', 'keep-alive', 'set-cookie', 'set-cookie2'
-])
+// 配置缓存：30分钟
+const FRESH = 1800;
 
-const JSON_SOURCES = {
-  'jin18': 'https://raw.githubusercontent.com/KonoLLo/LunaTV-config/refs/heads/main/jin18.json',
-  'jingjian': 'https://raw.githubusercontent.com/KonoLLo/LunaTV-config/refs/heads/main/jingjian.json',
-  'full': 'https://raw.githubusercontent.com/KonoLLo/LunaTV-config/refs/heads/main/LunaTV-config.json'
-}
+// 旧缓存保留：24小时
+const STALE = 86400;
 
-const FORMAT_CONFIG = {
-  '0': { proxy: false, base58: false },
-  'raw': { proxy: false, base58: false },
-  '1': { proxy: true, base58: false },
-  'proxy': { proxy: true, base58: false },
-  '2': { proxy: false, base58: true },
-  'base58': { proxy: false, base58: true },
-  '3': { proxy: true, base58: true },
-  'proxy-base58': { proxy: true, base58: true }
-}
+// 请求超时：9秒
+const TIMEOUT = 9000;
 
-// Base58 编码函数
-const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
-function base58Encode(obj) {
-  const str = JSON.stringify(obj)
-  const bytes = new TextEncoder().encode(str)
+const memory = new Map();
 
-  let intVal = 0n
-  for (let b of bytes) {
-    intVal = (intVal << 8n) + BigInt(b)
-  }
+// ==================== 响应处理 ====================
 
-  let result = ''
-  while (intVal > 0n) {
-    const mod = intVal % 58n
-    result = BASE58_ALPHABET[Number(mod)] + result
-    intVal = intVal / 58n
-  }
-
-  for (let b of bytes) {
-    if (b === 0) result = BASE58_ALPHABET[0] + result
-    else break
-  }
-
-  return result
-}
-
-// JSON api 字段前缀替换
-function addOrReplacePrefix(obj, newPrefix) {
-  if (typeof obj !== 'object' || obj === null) return obj
-  if (Array.isArray(obj)) return obj.map(item => addOrReplacePrefix(item, newPrefix))
-  const newObj = {}
-  for (const key in obj) {
-    if (key === 'api' && typeof obj[key] === 'string') {
-      let apiUrl = obj[key]
-      const urlIndex = apiUrl.indexOf('?url=')
-      if (urlIndex !== -1) apiUrl = apiUrl.slice(urlIndex + 5)
-      if (!apiUrl.startsWith(newPrefix)) apiUrl = newPrefix + apiUrl
-      newObj[key] = apiUrl
-    } else {
-      newObj[key] = addOrReplacePrefix(obj[key], newPrefix)
+function reply(
+  body,
+  status = 200,
+  type = 'application/json; charset=utf-8'
+) {
+  return new Response(body, {
+    status,
+    headers: {
+      ...CORS,
+      'Content-Type': type,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer'
     }
-  }
-  return newObj
+  });
 }
 
-// ---------- 安全版：KV 缓存 ----------
-async function getCachedJSON(url) {
-  const kvAvailable = typeof KV !== 'undefined' && KV && typeof KV.get === 'function'
-
-  if (kvAvailable) {
-    const cacheKey = 'CACHE_' + url
-    const cached = await KV.get(cacheKey)
-    if (cached) {
-      try {
-        return JSON.parse(cached)
-      } catch (e) {
-        await KV.delete(cacheKey)
-      }
-    }
-    const res = await fetch(url)
-    if (!res.ok) throw new Error(`Fetch failed: ${res.status}`)
-    const data = await res.json()
-    await KV.put(cacheKey, JSON.stringify(data), { expirationTtl: 1800 })   // 缓存十分钟
-    return data
-  } else {
-    const res = await fetch(url)
-    if (!res.ok) throw new Error(`Fetch failed: ${res.status}`)
-    return await res.json()
-  }
+function fail(status, error) {
+  return reply(JSON.stringify({ error }), status);
 }
 
-// ---------- 安全版：错误日志 ----------
-async function logError(type, info) {
-  // 保留错误输出，便于调试
-  console.error('[ERROR]', type, info)
+// ==================== 超时控制 ====================
 
-  // 禁止写入 KV
-  return
-}
+async function timedFetch(url, options = {}) {
+  const controller = new AbortController();
 
-// ---------- 主逻辑 ----------
-async function handleRequest(request) {
-  // 快速处理 OPTIONS 请求
-  if (request.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: CORS_HEADERS })
-  }
+  const timer = setTimeout(
+    () => controller.abort(),
+    TIMEOUT
+  );
 
-  const reqUrl = new URL(request.url)
-  const pathname = reqUrl.pathname
-  const targetUrlParam = reqUrl.searchParams.get('url')
-  const formatParam = reqUrl.searchParams.get('format')
-  const prefixParam = reqUrl.searchParams.get('prefix')
-  const sourceParam = reqUrl.searchParams.get('source')
+  const { consume, ...fetchOptions } = options;
 
-  const currentOrigin = reqUrl.origin
-  const defaultPrefix = currentOrigin + '/?url='
-
-  // 🩺 健康检查（最常见的性能检查，提前处理）
-  if (pathname === '/health') {
-    return new Response('OK', { status: 200, headers: CORS_HEADERS })
-  }
-
-  // 通用代理请求处理
-  if (targetUrlParam) {
-    return handleProxyRequest(request, targetUrlParam, currentOrigin)
-  }
-
-  // JSON 格式输出处理
-  if (formatParam !== null) {
-    return handleFormatRequest(formatParam, sourceParam, prefixParam, defaultPrefix)
-  }
-
-  // 返回首页文档
-  return handleHomePage(currentOrigin, defaultPrefix)
-}
-
-// ---------- 代理请求处理子模块 ----------
-async function handleProxyRequest(request, targetUrlParam, currentOrigin) {
-  // 🚨 防止递归调用自身
-  if (targetUrlParam.startsWith(currentOrigin)) {
-    return errorResponse('Loop detected: self-fetch blocked', { url: targetUrlParam }, 400)
-  }
-
-  // 🚨 防止无效 URL
-  if (!/^https?:\/\//i.test(targetUrlParam)) {
-    return errorResponse('Invalid target URL', { url: targetUrlParam }, 400)
-  }
-
-  let fullTargetUrl = targetUrlParam
-  const urlMatch = request.url.match(/[?&]url=([^&]+(?:&.*)?)/)
-  if (urlMatch) fullTargetUrl = decodeURIComponent(urlMatch[1])
-
-  let targetURL
   try {
-    targetURL = new URL(fullTargetUrl)
+    const response = await fetch(url, {
+      ...fetchOptions,
+      redirect: 'manual',
+      signal: controller.signal
+    });
+
+    return await consume(response);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ==================== 配置缓存 ====================
+
+async function config(source, env, ctx) {
+  const key = 'v2:' + source;
+
+  let old = memory.get(key);
+
+  // 读取 KV 缓存
+  if (!old && env.KV) {
+    try {
+      old = await env.KV.get(key, 'json');
+    } catch {}
+  }
+
+  // 使用有效缓存
+  if (
+    old &&
+    Date.now() - old.time < FRESH * 1000
+  ) {
+    memory.set(key, old);
+    return old.data;
+  }
+
+  try {
+    const data = await timedFetch(SOURCES[source], {
+      consume: async response => {
+        if (!response.ok) {
+          throw new Error('Upstream error');
+        }
+
+        return response.json();
+      }
+    });
+
+    if (!data || typeof data !== 'object') {
+      throw new Error('Invalid configuration');
+    }
+
+    const entry = {
+      time: Date.now(),
+      data
+    };
+
+    memory.set(key, entry);
+
+    // 异步写入 KV，不阻塞响应
+    if (env.KV) {
+      ctx.waitUntil(
+        env.KV.put(
+          key,
+          JSON.stringify(entry),
+          { expirationTtl: STALE }
+        ).catch(() => {})
+      );
+    }
+
+    return data;
+
+  } catch (error) {
+
+    // GitHub 请求失败时回退到旧缓存
+    if (
+      old &&
+      Date.now() - old.time < STALE * 1000
+    ) {
+      return old.data;
+    }
+
+    throw error;
+  }
+}
+
+// ==================== URL 处理 ====================
+
+function unwrap(value) {
+  const url = new URL(value);
+  const nested = url.searchParams.get('url');
+
+  return nested && /^https?:\/\//i.test(nested)
+    ? nested
+    : value;
+}
+
+// 递归处理配置中的 api 字段
+function walk(obj, fn) {
+  if (Array.isArray(obj)) {
+    return obj.map(value => walk(value, fn));
+  }
+
+  if (obj && typeof obj === 'object') {
+    return Object.fromEntries(
+      Object.entries(obj).map(([key, value]) => [
+        key,
+        key === 'api' && typeof value === 'string'
+          ? fn(value)
+          : walk(value, fn)
+      ])
+    );
+  }
+
+  return obj;
+}
+
+// ==================== Base58 编码 ====================
+
+function base58(data) {
+  const bytes = new TextEncoder().encode(
+    JSON.stringify(data)
+  );
+
+  const alphabet =
+    '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+  let number = 0n;
+
+  // 分块转换，减少 BigInt 运算次数
+  for (let i = 0; i < bytes.length; i += 6) {
+    let part = 0;
+    const end = Math.min(i + 6, bytes.length);
+
+    for (let j = i; j < end; j++) {
+      part = part * 256 + bytes[j];
+    }
+
+    number =
+      (number << BigInt(8 * (end - i))) +
+      BigInt(part);
+  }
+
+  const radix = 58n ** 8n;
+  const chunks = [];
+
+  while (number) {
+    let remainder = number % radix;
+    number /= radix;
+
+    let text = '';
+
+    do {
+      text =
+        alphabet[Number(remainder % 58n)] +
+        text;
+
+      remainder /= 58n;
+    } while (remainder);
+
+    chunks.push(
+      number ? text.padStart(8, '1') : text
+    );
+  }
+
+  let zeros = 0;
+
+  while (
+    zeros < bytes.length &&
+    bytes[zeros] === 0
+  ) {
+    zeros++;
+  }
+
+  return (
+    '1'.repeat(zeros) +
+    chunks.reverse().join('')
+  );
+}
+
+// ==================== 安全验证 ====================
+
+function validTarget(value) {
+  const url = new URL(value);
+
+  if (
+    !['http:', 'https:'].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    url.port ||
+    !url.hostname.includes('.') ||
+    /^\d|^\[|\.(localhost|local|internal)$/i.test(
+      url.hostname
+    )
+  ) {
+    throw new Error('Invalid target');
+  }
+
+  return url;
+}
+
+// Token 鉴权
+function authorized(request, url, env) {
+  return (
+    !env.ACCESS_TOKEN ||
+    url.searchParams.get('token') ===
+      env.ACCESS_TOKEN ||
+    request.headers.get('Authorization') ===
+      'Bearer ' + env.ACCESS_TOKEN
+  );
+}
+
+// ==================== API 中转代理 ====================
+
+async function proxy(request, url, env, ctx) {
+  let target;
+
+  try {
+    target = validTarget(
+      url.searchParams.get('url')
+    );
   } catch {
-    await logError('proxy', { message: 'Invalid URL', url: fullTargetUrl })
-    return errorResponse('Invalid URL', { url: fullTargetUrl }, 400)
+    return fail(400, 'Invalid target URL');
+  }
+
+  // 防止代理递归
+  if (target.origin === url.origin) {
+    return fail(400, 'Self proxy blocked');
+  }
+
+  // 额外允许的域名
+  const hosts = new Set(
+    (env.ALLOWED_HOSTS || '')
+      .split(',')
+      .map(value => value.trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  // 自动从配置源提取 API 域名
+  const results = await Promise.allSettled(
+    Object.keys(SOURCES).map(source =>
+      config(source, env, ctx)
+    )
+  );
+
+  for (const result of results) {
+    if (result.status === 'fulfilled') {
+      walk(result.value, value => {
+        try {
+          hosts.add(
+            validTarget(unwrap(value)).hostname
+          );
+        } catch {}
+
+        return value;
+      });
+    }
+  }
+
+  // 禁止代理非白名单域名
+  if (!hosts.has(target.hostname)) {
+    return fail(403, 'Target host not allowed');
+  }
+
+  // 仅转发必要请求头
+  const headers = new Headers();
+
+  for (const key of [
+    'accept',
+    'accept-language',
+    'range',
+    'if-none-match',
+    'if-modified-since'
+  ]) {
+    if (request.headers.has(key)) {
+      headers.set(
+        key,
+        request.headers.get(key)
+      );
+    }
   }
 
   try {
-    const proxyRequest = new Request(targetURL.toString(), {
+    return await timedFetch(target.href, {
       method: request.method,
-      headers: request.headers,
-      body: request.method !== 'GET' && request.method !== 'HEAD'
-        ? await request.arrayBuffer()
-        : undefined,
-    })
+      headers,
 
-    const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), 9000)
-    const response = await fetch(proxyRequest, { signal: controller.signal })
-    clearTimeout(timeoutId)
+      consume: async response => {
 
-    const responseHeaders = new Headers(CORS_HEADERS)
-    for (const [key, value] of response.headers) {
-      if (!EXCLUDE_HEADERS.has(key.toLowerCase())) {
-        responseHeaders.set(key, value)
+        // 禁止上游重定向绕过白名单
+        if (
+          response.status >= 300 &&
+          response.status < 400 &&
+          response.status !== 304
+        ) {
+          return fail(
+            502,
+            'Upstream redirect blocked'
+          );
+        }
+
+        const outputHeaders = new Headers({
+          ...CORS,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy':
+            "default-src 'none'; sandbox"
+        });
+
+        for (const key of [
+          'content-type',
+          'content-range',
+          'accept-ranges',
+          'etag',
+          'last-modified'
+        ]) {
+          if (response.headers.has(key)) {
+            outputHeaders.set(
+              key,
+              response.headers.get(key)
+            );
+          }
+        }
+
+        // 防止代理页面执行 HTML 脚本
+        if (
+          (response.headers.get('content-type') || '')
+            .includes('text/html')
+        ) {
+          outputHeaders.set(
+            'Content-Type',
+            'text/plain; charset=utf-8'
+          );
+        }
+
+        const body =
+          request.method === 'HEAD' ||
+          [204, 205, 304].includes(response.status)
+            ? null
+            : await response.arrayBuffer();
+
+        return new Response(body, {
+          status: response.status,
+          headers: outputHeaders
+        });
       }
-    }
+    });
 
-    return new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: responseHeaders
-    })
-  } catch (err) {
-    await logError('proxy', { message: err.message || '代理请求失败', url: fullTargetUrl })
-    return errorResponse('Proxy Error', {
-      message: err.message || '代理请求失败',
-      target: fullTargetUrl,
-      timestamp: new Date().toISOString()
-    }, 502)
+  } catch {
+    return fail(
+      502,
+      'Upstream unavailable or timeout'
+    );
   }
 }
 
-// ---------- JSON 格式输出处理子模块 ----------
-async function handleFormatRequest(formatParam, sourceParam, prefixParam, defaultPrefix) {
-  try {
-    const config = FORMAT_CONFIG[formatParam]
-    if (!config) {
-      return errorResponse('Invalid format parameter', { format: formatParam }, 400)
-    }
+// ==================== 首页 UI ====================
 
-    const selectedSource = JSON_SOURCES[sourceParam] || JSON_SOURCES['full']
-    const data = await getCachedJSON(selectedSource)
-    
-    const newData = config.proxy
-      ? addOrReplacePrefix(data, prefixParam || defaultPrefix)
-      : data
-
-    if (config.base58) {
-      const encoded = base58Encode(newData)
-      return new Response(encoded, {
-        headers: { 'Content-Type': 'text/plain;charset=UTF-8', ...CORS_HEADERS },
-      })
-    } else {
-      return new Response(JSON.stringify(newData), {
-        headers: { 'Content-Type': 'application/json;charset=UTF-8', ...CORS_HEADERS },
-      })
-    }
-  } catch (err) {
-    await logError('json', { message: err.message })
-    return errorResponse(err.message, {}, 500)
-  }
-}
-
-// ---------- 首页文档处理 ----------
-async function handleHomePage(currentOrigin, defaultPrefix) {
-  const html = `<!DOCTYPE html>
+const HOME = `
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>API 中转代理服务</title>
+  <meta name="viewport"
+        content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+
+  <title>LunaTV Proxy</title>
+
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; max-width: 800px; margin: 50px auto; padding: 20px; line-height: 1.6; }
-    h1 { color: #333; }
-    h2 { color: #555; margin-top: 30px; }
-    code { background: #f4f4f4; padding: 2px 6px; border-radius: 3px; font-size: 14px; }
-    pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }
-    .example { background: #e8f5e9; padding: 15px; border-left: 4px solid #4caf50; margin: 20px 0; }
-    .section { background: #f9f9f9; padding: 15px; border-radius: 5px; margin: 15px 0; }
-    table { width: 100%; border-collapse: collapse; margin: 15px 0; }
-    table td { padding: 8px; border: 1px solid #ddd; }
-    table td:first-child { background: #f5f5f5; font-weight: bold; width: 30%; }
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f5f7;
+      --card: #ffffff;
+      --text: #202124;
+      --muted: #86868b;
+      --border: #e5e5e7;
+      --accent: #526b91;
+      --input: #f8f8fa;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #101114;
+        --card: #191b20;
+        --text: #e8e9ed;
+        --muted: #92959e;
+        --border: #2d3037;
+        --accent: #526b91;
+        --input: #14161a;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 48px 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system,
+        BlinkMacSystemFont, "Segoe UI",
+        sans-serif;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    main {
+      max-width: 520px;
+      margin: 0 auto;
+    }
+
+    header {
+      margin-bottom: 28px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 30px;
+      font-weight: 650;
+      letter-spacing: -1.2px;
+    }
+
+    .version {
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--muted);
+      letter-spacing: 0;
+    }
+
+    .subtitle {
+      margin: 5px 0 0;
+      color: var(--muted);
+    }
+
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+    }
+
+    .field {
+      margin-bottom: 18px;
+    }
+
+    label {
+      display: block;
+      margin-bottom: 7px;
+      font-size: 13px;
+      font-weight: 500;
+    }
+
+    input, select, textarea {
+      width: 100%;
+      padding: 12px;
+      font: inherit;
+      color: var(--text);
+      background: var(--input);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      outline: none;
+    }
+
+    input:focus,
+    select:focus,
+    textarea:focus {
+      border-color: var(--accent);
+    }
+
+    textarea {
+      min-height: 96px;
+      resize: vertical;
+      font-family: monospace;
+      font-size: 12px;
+      word-break: break-all;
+    }
+
+    button {
+      width: 100%;
+      padding: 13px;
+      color: #fff;
+      background: var(--accent);
+      border: none;
+      border-radius: 8px;
+      font: inherit;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    button:active {
+      opacity: .8;
+    }
+
+    .hint {
+      margin: 7px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 20px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    a {
+      color: var(--muted);
+      text-decoration: none;
+    }
+
+    .status {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #38a169;
+      margin-right: 6px;
+    }
+
+    @media (max-width: 480px) {
+      body {
+        padding: 28px 16px;
+      }
+
+      .panel {
+        padding: 20px;
+      }
+    }
   </style>
 </head>
+
 <body>
-  <h1>🔄 API 中转代理服务</h1>
-  <p>通用 API 中转代理，用于访问被墙或限制的接口。</p>
-  
-  <h2>使用方法</h2>
-  <p>中转任意 API：在请求 URL 后添加 <code>?url=目标地址</code> 参数</p>
-  <pre>${defaultPrefix}<示例API地址></pre>
-  
-  <h2>配置订阅参数说明</h2>
-  <div class="section">
-    <table>
-      <tr>
-        <td>format</td>
-        <td><code>0</code> 或 <code>raw</code> = 原始 JSON<br>
-            <code>1</code> 或 <code>proxy</code> = 添加代理前缀<br>
-            <code>2</code> 或 <code>base58</code> = 原始 Base58 编码<br>
-            <code>3</code> 或 <code>proxy-base58</code> = 代理 Base58 编码</td>
-      </tr>
-      <tr>
-        <td>source</td>
-        <td><code>jin18</code> = 精简版<br>
-            <code>jingjian</code> = 精简版+成人<br>
-            <code>full</code> = 完整版（默认）</td>
-      </tr>
-      <tr>
-        <td>prefix</td>
-        <td>自定义代理前缀（仅在 format=1 或 3 时生效）</td>
-      </tr>
-    </table>
-  </div>
-  
-  <h2>配置订阅链接示例</h2>
-    
-  <div class="section">
-    <h3>📦 精简版（jin18）</h3>
-    <p>原始 JSON：<br><code class="copyable">${currentOrigin}?format=0&source=jin18</code> <button class="copy-btn">复制</button></p>
-    <p>中转代理 JSON：<br><code class="copyable">${currentOrigin}?format=1&source=jin18</code> <button class="copy-btn">复制</button></p>
-    <p>原始 Base58：<br><code class="copyable">${currentOrigin}?format=2&source=jin18</code> <button class="copy-btn">复制</button></p>
-    <p>中转 Base58：<br><code class="copyable">${currentOrigin}?format=3&source=jin18</code> <button class="copy-btn">复制</button></p>
-  </div>
-  
-  <div class="section">
-    <h3>📦 精简版+成人（jingjian）</h3>
-    <p>原始 JSON：<br><code class="copyable">${currentOrigin}?format=0&source=jingjian</code> <button class="copy-btn">复制</button></p>
-    <p>中转代理 JSON：<br><code class="copyable">${currentOrigin}?format=1&source=jingjian</code> <button class="copy-btn">复制</button></p>
-    <p>原始 Base58：<br><code class="copyable">${currentOrigin}?format=2&source=jingjian</code> <button class="copy-btn">复制</button></p>
-    <p>中转 Base58：<br><code class="copyable">${currentOrigin}?format=3&source=jingjian</code> <button class="copy-btn">复制</button></p>
-  </div>
-  
-  <div class="section">
-    <h3>📦 完整版（full，默认）</h3>
-    <p>原始 JSON：<br><code class="copyable">${currentOrigin}?format=0&source=full</code> <button class="copy-btn">复制</button></p>
-    <p>中转代理 JSON：<br><code class="copyable">${currentOrigin}?format=1&source=full</code> <button class="copy-btn">复制</button></p>
-    <p>原始 Base58：<br><code class="copyable">${currentOrigin}?format=2&source=full</code> <button class="copy-btn">复制</button></p>
-    <p>中转 Base58：<br><code class="copyable">${currentOrigin}?format=3&source=full</code> <button class="copy-btn">复制</button></p>
-  </div>
-  
-  <h2>支持的功能</h2>
-  <ul>
-    <li>✅ 支持 GET、POST、PUT、DELETE 等所有 HTTP 方法</li>
-    <li>✅ 自动转发请求头和请求体</li>
-    <li>✅ 保留原始响应头（除敏感信息）</li>
-    <li>✅ 完整的 CORS 支持</li>
-    <li>✅ 超时保护（9 秒）</li>
-    <li>✅ 支持多种配置源切换</li>
-    <li>✅ 支持 Base58 编码输出</li>
-  </ul>
-  
+  <main>
+
+    <header>
+      <h1>
+        LunaTV Proxy
+        <span class="version">V2.0</span>
+      </h1>
+
+      <p class="subtitle">
+        私人订阅 · 轻量中转服务
+      </p>
+    </header>
+
+    <section class="panel">
+
+      <div class="field">
+        <label for="source">配置源</label>
+
+        <select id="source">
+          <option value="jin18">
+            精简版
+          </option>
+
+          <option value="jingjian">
+            精简版 + 成人
+          </option>
+
+          <option value="full">
+            完整版
+          </option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="format">订阅格式</label>
+
+        <select id="format">
+          <option value="0">
+            原始 JSON
+          </option>
+
+          <option value="1">
+            代理 JSON
+          </option>
+
+          <option value="2">
+            原始 Base58
+          </option>
+
+          <option value="3" selected>
+            代理 Base58
+          </option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="token">访问 Token</label>
+
+        <input
+          id="token"
+          type="password"
+          autocomplete="off"
+          placeholder="未设置则留空"
+        >
+
+        <p class="hint">
+          请勿向他人分享包含 Token 的链接。
+        </p>
+      </div>
+
+      <div class="field">
+        <label for="prefix">
+          自定义代理前缀
+        </label>
+
+        <input
+          id="prefix"
+          placeholder="默认使用当前域名"
+          autocomplete="off"
+        >
+      </div>
+
+      <div class="field">
+        <label for="output">订阅地址</label>
+
+        <textarea
+          id="output"
+          readonly
+          spellcheck="false"
+        ></textarea>
+      </div>
+
+      <button id="copy">
+        复制订阅链接
+      </button>
+
+    </section>
+
+    <footer>
+      <span>
+        <span class="status"></span>
+        Worker 已响应
+      </span>
+
+      <a href="/health">健康检查</a>
+
+      <span>Private Edition</span>
+    </footer>
+
+  </main>
+
   <script>
-    document.querySelectorAll('.copy-btn').forEach((btn, idx) => {
-      btn.addEventListener('click', () => {
-        const text = document.querySelectorAll('.copyable')[idx].innerText;
-        navigator.clipboard.writeText(text).then(() => {
-          btn.innerText = '已复制！';
-          setTimeout(() => (btn.innerText = '复制'), 1500);
-        });
-      });
-    });
+    const $ = id =>
+      document.getElementById(id);
+
+    function update() {
+      const url = new URL(
+        '/',
+        location.origin
+      );
+
+      for (const key of [
+        'source',
+        'format',
+        'token',
+        'prefix'
+      ]) {
+        if ($(key).value) {
+          url.searchParams.set(
+            key,
+            $(key).value
+          );
+        }
+      }
+
+      $('output').value = url.href;
+    }
+
+    for (const key of [
+      'source',
+      'format',
+      'token',
+      'prefix'
+    ]) {
+      $(key).addEventListener(
+        'input',
+        update
+      );
+    }
+
+    $('copy').onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(
+          $('output').value
+        );
+
+        $('copy').textContent = '已复制';
+
+        setTimeout(() => {
+          $('copy').textContent =
+            '复制订阅链接';
+        }, 1500);
+
+      } catch {
+        $('output').select();
+
+        $('copy').textContent =
+          '请手动复制';
+      }
+    };
+
+    update();
   </script>
 </body>
-</html>`
+</html>
+`;
 
-  return new Response(html, { 
-    status: 200, 
-    headers: { 'Content-Type': 'text/html; charset=utf-8', ...CORS_HEADERS } 
-  })
-}
+// ==================== Worker 统一入口 ====================
 
-// ---------- 统一错误响应处理 ----------
-function errorResponse(error, data = {}, status = 400) {
-  return new Response(JSON.stringify({ error, ...data }), {
-    status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
-  })
-}
+export default {
+
+  async fetch(request, env, ctx) {
+
+    const url = new URL(request.url);
+
+    // CORS 预检请求
+    if (request.method === 'OPTIONS') {
+      return reply(null, 204);
+    }
+
+    // 限制请求方法
+    if (
+      !['GET', 'HEAD'].includes(request.method)
+    ) {
+      return fail(405, 'Method not allowed');
+    }
+
+    // 健康检查
+    if (url.pathname === '/health') {
+      return reply('OK', 200, 'text/plain');
+    }
+
+    // 返回首页
+    if (
+      !url.searchParams.has('url') &&
+      !url.searchParams.has('format')
+    ) {
+      return reply(
+        HOME,
+        200,
+        'text/html; charset=utf-8'
+      );
+    }
+
+    // 私人访问鉴权
+    if (!authorized(request, url, env)) {
+      return fail(401, 'Unauthorized');
+    }
+
+    // API 中转请求
+    if (url.searchParams.has('url')) {
+      return proxy(request, url, env, ctx);
+    }
+
+    // 配置源
+    const source =
+      url.searchParams.get('source') || 'full';
+
+    if (!Object.hasOwn(SOURCES, source)) {
+      return fail(400, 'Invalid source');
+    }
+
+    // 兼容旧版格式参数
+    const aliases = {
+      raw: '0',
+      proxy: '1',
+      base58: '2',
+      'proxy-base58': '3'
+    };
+
+    const raw = url.searchParams.get('format');
+
+    const format = Object.hasOwn(aliases, raw)
+      ? aliases[raw]
+      : raw;
+
+    if (
+      !['0', '1', '2', '3'].includes(format)
+    ) {
+      return fail(400, 'Invalid format');
+    }
+
+    try {
+
+      let data = await config(
+        source,
+        env,
+        ctx
+      );
+
+      // 添加代理前缀
+      if (format === '1' || format === '3') {
+
+        const proxyURL = new URL(
+          '/',
+          url.origin
+        );
+
+        if (env.ACCESS_TOKEN) {
+          proxyURL.searchParams.set(
+            'token',
+            env.ACCESS_TOKEN
+          );
+        }
+
+        const prefix =
+          url.searchParams.get('prefix') ||
+          proxyURL.href +
+          (proxyURL.search ? '&' : '?') +
+          'url=';
+
+        data = walk(data, value => {
+          try {
+            return (
+              prefix +
+              encodeURIComponent(unwrap(value))
+            );
+          } catch {
+            return value;
+          }
+        });
+      }
+
+      // Base58 输出
+      if (format === '2' || format === '3') {
+        return reply(
+          base58(data),
+          200,
+          'text/plain; charset=utf-8'
+        );
+      }
+
+      // JSON 输出
+      return reply(JSON.stringify(data));
+
+    } catch {
+      return fail(
+        502,
+        'Configuration source unavailable'
+      );
+    }
+  }
+};
