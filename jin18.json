@@ -2,44 +2,34 @@
   "cache_time": 7200,
   "api_site": {
     "hhzyapi.com": {
-      "name": "豪华资源",
+      "name": "🎬豪华资源",
       "api": "https://hhzyapi.com/api.php/provide/vod/",
       "detail": "https://huohuzy.com/"
     },
     "juliang.app": {
-      "name": "巨量资源",
+      "name": "🎬巨量资源",
       "api": "https://api.juliang.live/api/provide/vod/",
       "detail": "https://juliang.app/"
     },
     "tyyszy.com": {
-      "name": "天涯资源",
+      "name": "🎬天涯资源",
       "api": "https://ty.tyyszy5.com/api.php/provide/vod/",
       "detail": "https://tyyszy.com/"
     },
     "huyaapi.com": {
-      "name": "虎牙资源",
+      "name": "🎬虎牙资源",
       "api": "https://www.huyaapi.com/api.php/provide/vod/",
       "detail": "https://huyazy.net/"
     },
     "hongniuzy2.com": {
-      "name": "红牛资源",
+      "name": "🎬红牛资源",
       "api": "https://www.hongniuzy2.com/api.php/provide/vod/",
       "detail": "https://hongniuziyuan.com/"
     },
     "wsyzy.cc": {
-      "name": "无印良品",
+      "name": "🎬无印良品",
       "api": "https://api.wsyzy.net/api.php/provide/vod/",
       "detail": "https://wsyzy.cc/"
-    },
-    "weimizy.com": {
-      "name": "维密资源",
-      "api": "https://api.weimizy.com/api.php/provide/vod/",
-      "detail": "https://weimizy.com/"
-    },
-    "xyezy.com": {
-      "name": "星夜资源",
-      "api": "https://xyezy.com/api.php/provide/vod/",
-      "detail": "https://xyezy.com/"
     }
   }
 }
