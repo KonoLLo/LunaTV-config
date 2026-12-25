@@ -342,7 +342,7 @@ console.log(`Request from: ${request.headers.get('cf-connecting-ip')}`)
   
 # API 健康报告（每日自动检测API状态）
 
-## API 状态（最近更新：2026-12-25 05:52 CST）
+## API 状态（最近更新：2026-12-26 05:51 CST）
 
 - 总 API 数量：8
 - 成功 API 数量：8
@@ -358,14 +358,14 @@ console.log(`Request from: ${request.headers.get('cf-connecting-ip')}`)
 <!-- API_TABLE_START -->
 | 状态 | 资源名称 | 地址 | API | 搜索功能 | 成功次数 | 失败次数 | 成功率 | 最近7天趋势 |
 |------|---------|-----|-----|---------|---------:|--------:|-------:|--------------|
-| ✅ | 🎬天涯资源 | [Link](https://tyyszy.com/) | [Link](https://ty.tyyszy5.com/api.php/provide/vod/) | ❌ | 8 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
-| ✅ | 🎬巨量资源 | [Link](https://juliang.app/) | [Link](https://api.juliang.live/api/provide/vod/) | ✅ | 8 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
-| ✅ | 🎬无印良品 | [Link](https://wsyzy.cc/) | [Link](https://api.wsyzy.net/api.php/provide/vod/) | ❌ | 8 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
-| ✅ | 🎬红牛资源 | [Link](https://hongniuziyuan.com/) | [Link](https://www.hongniuzy2.com/api.php/provide/vod/) | ✅ | 8 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
-| ✅ | 🎬虎牙资源 | [Link](https://huyazy.net/) | [Link](https://www.huyaapi.com/api.php/provide/vod/) | ✅ | 8 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
-| ✅ | 🎬豪华资源 | [Link](https://huohuzy.com/) | [Link](https://hhzyapi.com/api.php/provide/vod/) | ✅ | 8 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
-| ✅ | 🔞星夜资源 | [Link](https://xyezy.com/) | [Link](https://xyezy.com/api.php/provide/vod/) | ✅ | 8 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
-| ✅ | 🔞维密资源 | [Link](https://weimizy.com/) | [Link](https://api.weimizy.com/api.php/provide/vod/) | ✅ | 8 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
+| ✅ | 🎬天涯资源 | [Link](https://tyyszy.com/) | [Link](https://ty.tyyszy5.com/api.php/provide/vod/) | ❌ | 9 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
+| ✅ | 🎬巨量资源 | [Link](https://juliang.app/) | [Link](https://api.juliang.live/api/provide/vod/) | ✅ | 9 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
+| ✅ | 🎬无印良品 | [Link](https://wsyzy.cc/) | [Link](https://api.wsyzy.net/api.php/provide/vod/) | ❌ | 9 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
+| ✅ | 🎬红牛资源 | [Link](https://hongniuziyuan.com/) | [Link](https://www.hongniuzy2.com/api.php/provide/vod/) | ✅ | 9 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
+| ✅ | 🎬虎牙资源 | [Link](https://huyazy.net/) | [Link](https://www.huyaapi.com/api.php/provide/vod/) | ✅ | 9 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
+| ✅ | 🎬豪华资源 | [Link](https://huohuzy.com/) | [Link](https://hhzyapi.com/api.php/provide/vod/) | ✅ | 9 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
+| ✅ | 🔞星夜资源 | [Link](https://xyezy.com/) | [Link](https://xyezy.com/api.php/provide/vod/) | ✅ | 9 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
+| ✅ | 🔞维密资源 | [Link](https://weimizy.com/) | [Link](https://api.weimizy.com/api.php/provide/vod/) | ✅ | 9 | 0 | 100.0% | ✅✅✅✅✅✅✅ |
 <!-- API_TABLE_END -->
 
 ---
